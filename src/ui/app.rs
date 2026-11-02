@@ -1168,6 +1168,8 @@ pub struct Tty7App {
     /// Where the active tab's panes were last drawn, which is the frame of
     /// reference a drag's landing is worked out in.
     pub(crate) pane_area: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Fork: the grid new panes spawn at (see `background_grid`).
+    pub(crate) whole_tab_grid: crate::ui::background_grid::WholeTabGrid,
     pub(crate) sidebar_search: Entity<InputState>,
     pub(crate) file_search: Entity<InputState>,
     _sidebar_search_sub: Subscription,
@@ -1688,6 +1690,7 @@ impl Tty7App {
                 pane_ws.clone(),
                 Some(workspace),
                 font_size,
+                None,
                 initial_cwd,
                 None,
                 None,
@@ -1709,8 +1712,15 @@ impl Tty7App {
                 }
             },
             some => {
-                let (tabs, active, dropped) =
-                    tabs_from_session(pane_ws.as_ref(), workspace, some, font_size, window, cx);
+                let (tabs, active, dropped) = tabs_from_session(
+                    pane_ws.as_ref(),
+                    workspace,
+                    some,
+                    font_size,
+                    None,
+                    window,
+                    cx,
+                );
                 if dropped > 0 {
                     startup_error = Some(gpui::SharedString::from(t_plural(
                         L10nKey::AppTabsNotRestored,
@@ -1835,6 +1845,7 @@ impl Tty7App {
             sidebar_divider: Rc::new(Cell::new(None)),
             sidebar_groups: Default::default(),
             pane_area: Rc::new(Cell::new(None)),
+            whole_tab_grid: Default::default(),
             sidebar_search,
             _sidebar_search_sub: sidebar_search_sub,
             file_search,
@@ -2255,6 +2266,7 @@ impl Tty7App {
             self.workspace,
             Some(session),
             font_size,
+            self.whole_tab_grid.get(),
             window,
             cx,
         );
@@ -2372,6 +2384,7 @@ impl Tty7App {
             &st.pane,
             alive.as_ref(),
             self.font_size,
+            self.whole_tab_grid.get(),
             window,
             cx,
         ) else {
@@ -4605,6 +4618,7 @@ impl Tty7App {
             self.window_workspace(cx),
             Some(self.workspace),
             self.font_size,
+            self.whole_tab_grid.get(),
             cwd,
             None,
             shell,
@@ -4649,7 +4663,14 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = match new_terminal_native(self.font_size, remote_start_dir, spec, window, cx) {
+        let view = match new_terminal_native(
+            self.font_size,
+            self.whole_tab_grid.get(),
+            remote_start_dir,
+            spec,
+            window,
+            cx,
+        ) {
             Ok(view) => view,
             Err(e) => {
                 log::error!("native SSH spawn failed: {e}");
@@ -4687,7 +4708,14 @@ impl Tty7App {
         // The far shell's last report, not a local path: a native SSH pane's
         // cwd only ever comes from OSC 7 sent across the link.
         let remote_start_dir = dead.read(cx).cwd();
-        let fresh = match new_terminal_native(self.font_size, remote_start_dir, spec, window, cx) {
+        let fresh = match new_terminal_native(
+            self.font_size,
+            self.whole_tab_grid.get(),
+            remote_start_dir,
+            spec,
+            window,
+            cx,
+        ) {
             Ok(view) => view,
             Err(e) => {
                 log::error!("native SSH respawn failed: {e}");
@@ -4774,7 +4802,14 @@ impl Tty7App {
         };
         let new = match spawn {
             SpawnAs::Ssh(spec) => {
-                match new_terminal_native(self.font_size, cwd, spec, window, cx) {
+                match new_terminal_native(
+                    self.font_size,
+                    self.whole_tab_grid.get(),
+                    cwd,
+                    spec,
+                    window,
+                    cx,
+                ) {
                     Ok(view) => PaneSlot::Ready(view),
                     Err(e) => {
                         log::error!("native SSH split spawn failed: {e}");
@@ -4797,6 +4832,7 @@ impl Tty7App {
                     self.window_workspace(cx),
                     Some(self.workspace),
                     self.font_size,
+                    self.whole_tab_grid.get(),
                     cwd,
                     None,
                     shell,
@@ -5647,6 +5683,7 @@ impl Tty7App {
             &layout,
             None,
             self.font_size,
+            self.whole_tab_grid.get(),
             window,
             cx,
         );
@@ -6260,6 +6297,7 @@ impl Tty7App {
             self.window_workspace(cx),
             Some(self.workspace),
             self.font_size,
+            self.whole_tab_grid.get(),
             cwd,
             None,
             shell,
@@ -6453,6 +6491,7 @@ impl Tty7App {
             self.window_workspace(cx),
             Some(self.workspace),
             self.font_size,
+            self.whole_tab_grid.get(),
             Some(wt.path),
             None,
             None,
@@ -9695,6 +9734,7 @@ impl Render for Tty7App {
         // (`text_sm`, `text_xs`, `rems(..)`) resolves against it, and the
         // terminal grid, sized in absolute px from `font_size`, does not move.
         window.set_rem_size(px(cx.global::<Config>().ui_font_size));
+        crate::ui::background_grid::track(self, window, cx);
         self.claim_pending_tab(window, cx);
         // Before anything asks where a tab is drawn: a tab that walked into a
         // pinned folder since the last frame is filed there on this one.
@@ -10883,6 +10923,7 @@ fn tabs_from_session(
     owner: WorkspaceId,
     session: Option<Session>,
     font_size: f32,
+    grid: Option<crate::ui::background_grid::Grid>,
     window: &mut Window,
     cx: &mut Context<Tty7App>,
 ) -> (Vec<Tab>, usize, usize) {
@@ -10911,6 +10952,7 @@ fn tabs_from_session(
             &st.pane,
             alive.as_ref(),
             font_size,
+            grid,
             window,
             cx,
         ) else {
@@ -11054,6 +11096,7 @@ fn session_to_pane(
     sp: &SessionPane,
     alive: Option<&std::collections::HashMap<u64, Option<String>>>,
     font_size: f32,
+    grid: Option<crate::ui::background_grid::Grid>,
     window: &mut Window,
     cx: &mut Context<Tty7App>,
 ) -> Option<Pane> {
@@ -11085,7 +11128,7 @@ fn session_to_pane(
                     let resolved = crate::ui::ssh_connect::resolve_persisted_ssh_spec(spec, cx);
                     // A native SSH leaf's recorded cwd is the far shell's own
                     // report, so it is where the redialled shell starts.
-                    match new_terminal_native(font_size, cwd.clone(), resolved, window, cx) {
+                    match new_terminal_native(font_size, grid, cwd.clone(), resolved, window, cx) {
                         Ok(view) => return Some(Pane::leaf(PaneSlot::Ready(view))),
                         Err(e) => log::error!("restoring native SSH pane failed: {e}"),
                     }
@@ -11103,6 +11146,7 @@ fn session_to_pane(
                 workspace.cloned(),
                 Some(owner),
                 font_size,
+                grid,
                 local_cwd,
                 restore,
                 shell.clone(),
@@ -11144,8 +11188,8 @@ fn session_to_pane(
                 SessionAxis::Vertical => Axis::Vertical,
             };
             match (
-                session_to_pane(workspace, owner, a, alive, font_size, window, cx),
-                session_to_pane(workspace, owner, b, alive, font_size, window, cx),
+                session_to_pane(workspace, owner, a, alive, font_size, grid, window, cx),
+                session_to_pane(workspace, owner, b, alive, font_size, grid, window, cx),
             ) {
                 (Some(a), Some(b)) => Some(Pane::split_node(axis, *ratio, a, b)),
                 (Some(only), None) | (None, Some(only)) => Some(only),
@@ -11159,6 +11203,7 @@ pub(crate) fn new_terminal(
     workspace: Option<crate::terminal::PaneWorkspace>,
     owner: Option<WorkspaceId>,
     font_size: f32,
+    grid: Option<crate::ui::background_grid::Grid>,
     working_directory: Option<std::path::PathBuf>,
     restore_pane: Option<u64>,
     shell: Option<ShellSpec>,
@@ -11175,6 +11220,7 @@ pub(crate) fn new_terminal(
             restore_pane,
             shell,
             owner,
+            grid,
             None,
         )?;
         return Ok(PaneSlot::Ready(build_terminal_view(
@@ -11193,6 +11239,8 @@ pub(crate) fn new_terminal(
         run_on_land: None,
         owner,
         font_size,
+        grid,
+        ..Default::default()
     };
     // The same leak the reconnect banner had: this name is read out as
     // "Connecting to {machine}…" and "Could not reach {machine}", and a
@@ -11236,6 +11284,7 @@ fn start_pane_spawn(
                     spawn.restore_pane,
                     spawn.shell.clone(),
                     spawn.owner,
+                    spawn.grid,
                     None,
                 )
                 .map_err(|e| format!("{e:#}"))
@@ -11412,12 +11461,13 @@ fn watch_pane_focus(
 /// [`inherited_start_dir`] for which openings carry one.
 pub(crate) fn new_terminal_native(
     font_size: f32,
+    grid: Option<crate::ui::background_grid::Grid>,
     remote_start_dir: Option<std::path::PathBuf>,
     spec: Box<crate::daemon::protocol::NativeSshSpec>,
     window: &mut Window,
     cx: &mut Context<Tty7App>,
 ) -> anyhow::Result<Entity<TerminalView>> {
-    let parts = TerminalView::spawn_native_ssh_terminal(spec, remote_start_dir)?;
+    let parts = TerminalView::spawn_native_ssh_terminal(spec, remote_start_dir, grid)?;
     let view = cx.new(|cx| {
         let mut view = TerminalView::from_native_ssh_parts(parts, window, cx);
         view.font_size = px(font_size);
@@ -12651,6 +12701,7 @@ mod tests {
                         run_on_land: None,
                         owner: None,
                         font_size: 14.0,
+                        ..Default::default()
                     },
                     cx,
                 )
@@ -14784,6 +14835,7 @@ mod tab_focus_memory_tests {
                     run_on_land: None,
                     owner: None,
                     font_size: 14.,
+                    ..Default::default()
                 },
                 cx,
             )
