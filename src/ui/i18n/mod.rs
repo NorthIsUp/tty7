@@ -1999,6 +1999,10 @@ l10n_keys! {
     GitHubNoSessionMatches,
     GitHubSortRecent,
     GitHubSortNumber,
+    // github-review
+    GitHubReviewPlaceholder,
+    GitHubReviewComment,
+    GitHubReviewApprove,
 }
 
 /// The source control strings that are translated but not yet displayed.
