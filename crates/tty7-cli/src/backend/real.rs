@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -5,7 +6,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use tty7_core::client::{ControlClient, PaneClient, PaneSession};
 use tty7_core::core::agent_hooks::{HookAgent, HookTarget, HooksState, hooks_state};
 use tty7_core::core::session::WorkspaceId;
-use tty7_core::core::term_modes::{Query, TerminalModes};
+use tty7_core::core::term_modes::{Query, TerminalModes, query_reply};
 use tty7_core::daemon::control::{
     ControlEvent, ControlHello, ControlHelloOk, ControlRequest, ReplyOk, RouteInfo,
 };
@@ -561,7 +562,7 @@ fn handle_run_frame<'a>(
                 let dark = owed.contains(&Query::ColorScheme)
                     && tty7_core::core::machine::appearance().dark;
                 for query in owed {
-                    let _ = send(query.reply(dark));
+                    let _ = send(&query_reply(query, dark));
                 }
             }
             bytes
@@ -574,6 +575,20 @@ fn handle_run_frame<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The replies owed for the queries a chunk of output carried, in order.
+    fn owed_replies(
+        modes: &mut TerminalModes,
+        bytes: &[u8],
+        dark: bool,
+    ) -> Vec<Cow<'static, [u8]>> {
+        modes.feed(bytes);
+        modes
+            .take_queries()
+            .into_iter()
+            .map(|query| query_reply(query, dark))
+            .collect()
+    }
 
     fn route(key: &str, kind: &str, connected: bool) -> RouteInfo {
         RouteInfo {
@@ -593,6 +608,37 @@ mod tests {
             },
             bytes: bytes.to_vec(),
         }
+    }
+
+    /// #1238: `tty7 run` is the pane's subscriber but not an emulator — the
+    /// daemon leaves every query to it and it streams only bytes. Without an
+    /// answer here, a program probing DA1, DA2 or XTVERSION waits out the
+    /// probe on silence, which is how kitty-graphics detection in multiplexers
+    /// times out.
+    #[test]
+    fn a_run_bridge_answers_the_identification_queries_its_stream_carries() {
+        let mut modes = TerminalModes::new();
+        let replies = owed_replies(&mut modes, b"\x1b[c\x1b[>c\x1b[>q", false);
+        assert_eq!(
+            replies.len(),
+            3,
+            "one answer each for DA1, DA2 and XTVERSION"
+        );
+        assert_eq!(replies[0].as_ref(), b"\x1b[?62;22c");
+        assert_eq!(
+            replies[2].as_ref(),
+            format!("\x1bP>|tty7 {}\x1b\\", env!("CARGO_PKG_VERSION")).as_bytes()
+        );
+
+        // A sequence split across frames still lands, and only once.
+        assert!(owed_replies(&mut modes, b"\x1b[>", false).is_empty());
+        let replies = owed_replies(&mut modes, b"q", false);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0].as_ref(),
+            format!("\x1bP>|tty7 {}\x1b\\", env!("CARGO_PKG_VERSION")).as_bytes()
+        );
+        assert!(owed_replies(&mut modes, b"nothing asked here", false).is_empty());
     }
 
     #[test]
@@ -727,8 +773,8 @@ mod tests {
         assert_eq!(out, b"c\x1b[?996n");
 
         let dark = tty7_core::core::machine::appearance().dark;
-        let mut expected = Query::DeviceAttributes.reply(dark).to_vec();
-        expected.extend_from_slice(Query::ColorScheme.reply(dark));
+        let mut expected = query_reply(Query::DeviceAttributes, dark).into_owned();
+        expected.extend_from_slice(&query_reply(Query::ColorScheme, dark));
         assert_eq!(sent, expected);
     }
 
